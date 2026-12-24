@@ -43,7 +43,7 @@ Delete `just_music.exe` and the `%APPDATA%\JustMusic` folder.
 
 ## Author
 
-Vibe-coded with DeepSeek v4.1 1017
+Vibe-coded via few LLMs
 
 ## License
 
