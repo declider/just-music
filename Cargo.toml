@@ -1,6 +1,6 @@
 [package]
 name = "just_music"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 description = "Small, fast, no-nonsense music player for Windows"
 
@@ -14,18 +14,23 @@ rodio = { version = "0.23", default-features = false, features = [
     "wav",
 ] }
 lofty = "0.25"
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
-rfd = { version = "0.18", default-features = false }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
+    "Win32_System_Com",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+# Only for `examples/gen_icon.rs`; the app decodes covers with Windows' own codecs.
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 
 [build-dependencies]
 embed-resource = "3.0"

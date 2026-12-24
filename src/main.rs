@@ -9,7 +9,8 @@ mod player;
 
 use std::{
     collections::{HashMap, VecDeque},
-    ffi::c_void,
+    ffi::{OsString, c_void},
+    os::windows::ffi::OsStringExt,
     path::{Path, PathBuf},
     ptr::null_mut,
     sync::{
@@ -39,6 +40,10 @@ use windows::{
             SetStretchBltMode, SetTextColor, StretchBlt, TRANSPARENT, UpdateWindow,
         },
         System::{
+            Com::{
+                CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+                CoTaskMemFree,
+            },
             LibraryLoader::GetModuleHandleW,
             Threading::{GetCurrentProcess, SetProcessWorkingSetSize},
         },
@@ -48,17 +53,20 @@ use windows::{
                 SetProcessDpiAwarenessContext,
             },
             Input::KeyboardAndMouse::{
-                GetFocus, ReleaseCapture, SetCapture, SetFocus, VK_DOWN, VK_LEFT, VK_RIGHT, VK_SPACE,
-                VK_UP,
+                GetFocus, MOD_NOREPEAT, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus,
+                TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_DOWN, VK_ESCAPE, VK_LEFT,
+                VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_RETURN, VK_RIGHT,
+                VK_SPACE, VK_UP,
             },
             Shell::{
-                NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION,
+                FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
+                SIGDN_FILESYSPATH, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION,
                 NOTIFYICONDATAW, NOTIFYICON_VERSION_4, Shell_NotifyIconW,
             },
             WindowsAndMessaging::*,
         },
     },
-    core::PCWSTR,
+    core::{PCWSTR, w},
 };
 
 // ---------------------------------------------------------------- drawing bits
@@ -75,7 +83,11 @@ const PLACEHOLDER: COLORREF = COLORREF(0x0080_7a78); // #787a80
 
 const ERROR_RED: COLORREF = COLORREF(0x0068_7cff);
 const WM_TRAY: u32 = WM_APP + 1;
+const WM_SEARCH_KEY: u32 = WM_APP + 2;
 const TIMER_ID: usize = 1;
+/// After 30 s without playing (200 ms ticks) the output device is closed: an
+/// open stream costs CPU wakeups and can keep the PC from sleeping.
+const IDLE_TICKS: u32 = 150;
 
 /// "TaskbarCreated" broadcast id, filled in at startup. Explorer sends it after
 /// a restart, which is when the tray icon has to be added back.
@@ -92,6 +104,7 @@ const CMD_QUEUE_NEXT: usize = 200;
 const CMD_QUEUE_ADD: usize = 201;
 const CMD_QUEUE_CLEAR: usize = 202;
 
+const WM_MOUSELEAVE: u32 = 0x02A3;
 const EM_SETCUEBANNER: u32 = 0x1501;
 const EM_SETLIMITTEXT: u32 = 0x00C5;
 const EM_SETRECT: u32 = 0x00B3;
@@ -127,9 +140,9 @@ impl Fonts {
             )
         };
         Self {
-            ui: make(14, 400, w_ptr("Segoe UI")),
-            small: make(11, 400, w_ptr("Segoe UI")),
-            icons: make(18, 400, w_ptr("Segoe MDL2 Assets")),
+            ui: make(14, 400, w!("Segoe UI")),
+            small: make(11, 400, w!("Segoe UI")),
+            icons: make(18, 400, w!("Segoe MDL2 Assets")),
         }
     }
 }
@@ -142,12 +155,6 @@ impl Drop for Fonts {
             let _ = DeleteObject(HGDIOBJ(self.icons.0));
         }
     }
-}
-
-fn w_ptr(s: &str) -> PCWSTR {
-    // Small static-ish strings; leaked so the PCWSTR stays valid.
-    let wide: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
-    PCWSTR(Box::leak(wide.into_boxed_slice()).as_ptr())
 }
 
 unsafe fn fill(hdc: HDC, r: RECT, color: COLORREF) {
@@ -586,6 +593,14 @@ struct App {
     volume: f32,
     shuffle: bool,
     queue: VecDeque<usize>,
+    /// Previously played files, so "previous" can retrace a shuffle.
+    history: Vec<PathBuf>,
+    /// Set while the output device is being reopened: whether to stay paused.
+    resume_paused: Option<bool>,
+    /// Timer ticks spent not playing; see `IDLE_TICKS`.
+    idle: u32,
+    /// Playback ran off the end of the list.
+    ended: bool,
     scroll: usize,
     drag: Drag,
 
@@ -601,7 +616,7 @@ struct App {
 
     cover: Option<Cover>,
     /// Cover decode running on a worker thread, tagged with the track's path.
-    cover_rx: Option<(PathBuf, Receiver<Option<library::CoverImage>>)>,
+    cover_rx: Option<(PathBuf, Receiver<Option<Vec<u8>>>)>,
     rng: u64,
     dpi_scale: f32,
     knob: Disc,
@@ -629,7 +644,8 @@ impl App {
             icon_small: HICON::default(),
             fonts: unsafe { Fonts::new((96.0 * dpi) as i32) },
             brush_input: unsafe { CreateSolidBrush(BG) },
-            audio: Audio::open().ok(),
+            // Opened by the first `play_index`, so startup stays quiet.
+            audio: None,
             error: None,
             tracks: Vec::new(),
             visible: Vec::new(),
@@ -641,6 +657,10 @@ impl App {
             volume: settings.volume,
             shuffle: settings.shuffle,
             queue: VecDeque::new(),
+            history: Vec::new(),
+            resume_paused: None,
+            idle: 0,
+            ended: false,
             scroll: 0,
             drag: Drag::None,
             hover: None,
@@ -665,10 +685,6 @@ impl App {
             tray_tip: String::new(),
         };
 
-        if let Some(audio) = &app.audio {
-            audio.set_volume(app.volume);
-        }
-
         unsafe {
             let dpi_px = (96.0 * dpi) as u32;
             app.icon = load_app_icon(dpi_px, false);
@@ -692,6 +708,7 @@ impl App {
             app.create_edit(hwnd);
             app.init_tray(hwnd);
         }
+        app.register_media_keys();
 
         let startup = std::env::args()
             .nth(1)
@@ -713,8 +730,8 @@ impl App {
         let Ok(edit) = (unsafe {
             CreateWindowExW(
                 WINDOW_EX_STYLE(0),
-                w_ptr("EDIT"),
-                w_ptr(""),
+                w!("EDIT"),
+                w!(""),
                 style,
                 0,
                 0,
@@ -735,7 +752,7 @@ impl App {
                 edit,
                 EM_SETCUEBANNER,
                 Some(WPARAM(0)),
-                Some(LPARAM(w_ptr("Search title or artist").0 as isize)),
+                Some(LPARAM(w!("Search title or artist").0 as isize)),
             );
             SendMessageW(edit, EM_SETLIMITTEXT, Some(WPARAM(255)), Some(LPARAM(0)));
             // Empty and unfocused: the window paints the faded placeholder instead.
@@ -900,6 +917,7 @@ impl App {
         self.playing = false;
         self.pos = 0.0;
         self.queue.clear();
+        self.history.clear();
         self.cover = None;
         self.cover_rx = None;
         if let Some(audio) = &self.audio {
@@ -989,7 +1007,11 @@ impl App {
             self.cover_rx = None;
         }
 
+        // A background rescan shouldn't throw the user back to the top.
+        let scroll = self.scroll;
         self.refilter();
+        self.scroll = scroll;
+        self.clamp_scroll();
         if let Some(folder) = self.folder.clone() {
             library::save_cache(&folder, &self.tracks);
         }
@@ -1013,15 +1035,17 @@ impl App {
         self.scroll = 0;
     }
 
-    fn play_index(&mut self, idx: usize) {
+    /// Returns whether the track actually started.
+    fn play_index(&mut self, idx: usize) -> bool {
         let Some(track) = self.tracks.get(idx) else {
-            return;
+            return false;
         };
         let path = track.path.clone();
         let title = track.title.clone();
         let artist = track.artist.clone();
+        self.resume_paused = None;
 
-        if self.audio.is_none() {
+        if self.audio.as_ref().is_none_or(|a| a.lost()) {
             // A device may show up after startup (headset plugged in, driver reload).
             self.audio = Audio::open().ok();
             if let Some(audio) = &self.audio {
@@ -1030,11 +1054,20 @@ impl App {
         }
         let Some(audio) = &self.audio else {
             self.error = Some("No audio output device".into());
-            return;
+            return false;
         };
-        match audio.play(&path, self.volume) {
+        let started = match audio.play(&path, self.volume) {
             Ok(()) => {
+                if let Some(old) = self.current.filter(|&c| c != idx)
+                    && let Some(old) = self.tracks.get(old)
+                {
+                    self.history.push(old.path.clone());
+                    if self.history.len() > 200 {
+                        self.history.remove(0);
+                    }
+                }
                 self.current = Some(idx);
+                self.ended = false;
                 self.pos = 0.0;
                 self.playing = true;
                 self.marquee = 0;
@@ -1049,47 +1082,75 @@ impl App {
                     };
                     let _ = SetWindowTextW(self.hwnd, &windows::core::HSTRING::from(text));
                 }
+                true
             }
             Err(e) => {
+                // The previous track may still be playing; don't leave it
+                // running behind a "Nothing playing" label.
+                audio.stop();
                 self.current = None;
                 self.playing = false;
                 self.cover = None;
                 self.cover_rx = None;
                 self.error = Some(format!("{title}: {e}"));
+                false
             }
-        }
+        };
         self.invalidate();
+        started
     }
 
     fn next_track(&mut self, wrap: bool) {
-        let idx = if let Some(i) = self.queue.pop_front() {
-            Some(i)
-        } else if self.shuffle && self.current.is_some() {
-            Some(shuffled_next(
-                self.tracks.len(),
-                self.current.unwrap_or(0),
-                self.rng_next(),
-            ))
-        } else {
-            sequential_next(self.tracks.len(), self.current, wrap)
-        };
-        match idx {
-            Some(i) => self.play_index(i),
-            None => {
-                if let Some(audio) = &self.audio {
-                    audio.stop();
-                }
-                self.playing = false;
-                self.pos = 0.0;
-                self.invalidate();
+        let mut from = self.current;
+        // Skip over unplayable files, but give up after a few in a row so an
+        // unplugged drive can't freeze the window.
+        for _ in 0..8 {
+            let next = if let Some(i) = self.queue.pop_front() {
+                Some(i)
+            } else if self.shuffle
+                && let Some(current) = from
+            {
+                Some(shuffled_next(self.tracks.len(), current, self.rng_next()))
+            } else {
+                sequential_next(self.tracks.len(), from, wrap)
+            };
+            let Some(i) = next else {
+                break;
+            };
+            if self.play_index(i) || self.audio.is_none() {
+                return;
             }
+            from = Some(i);
         }
+        if let Some(audio) = &self.audio {
+            audio.stop();
+        }
+        self.ended = true;
+        self.playing = false;
+        self.pos = 0.0;
+        self.invalidate();
     }
 
     fn prev_track(&mut self) {
         if self.pos > 3.0 {
             self.seek_to(0.0);
             return;
+        }
+        if self.shuffle {
+            while let Some(path) = self.history.pop() {
+                let Some(i) = self.tracks.iter().position(|t| t.path == path) else {
+                    continue;
+                };
+                let depth = self.history.len();
+                if self.play_index(i) {
+                    // Going back must not record the track we just left.
+                    self.history.truncate(depth);
+                    return;
+                }
+                if self.audio.is_none() {
+                    return;
+                }
+            }
         }
         let len = self.tracks.len();
         if len == 0 {
@@ -1104,6 +1165,12 @@ impl App {
 
     fn toggle_play(&mut self) {
         let Some(audio) = &self.audio else {
+            // The device was closed while idle.
+            if self.current.is_some() && !self.ended {
+                self.reopen_audio(false);
+            } else if !self.tracks.is_empty() {
+                self.next_track(true);
+            }
             return;
         };
         let finished = audio.finished();
@@ -1192,7 +1259,7 @@ impl App {
         let (tx, rx) = mpsc::channel();
         let thread_path = path.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(library::cover_rgba(&thread_path));
+            let _ = tx.send(library::cover_bgra(&thread_path));
         });
         self.cover_rx = Some((path, rx));
         self.invalidate();
@@ -1203,14 +1270,14 @@ impl App {
             return;
         };
         match rx.try_recv() {
-            Ok(Some((rgba, w, h))) => {
+            Ok(Some(bgra)) => {
                 let still_current = self
                     .current
                     .and_then(|i| self.tracks.get(i))
                     .is_some_and(|t| t.path == path);
                 if still_current {
                     unsafe {
-                        self.set_cover(rgba, w, h);
+                        self.set_cover(&bgra);
                     }
                     self.invalidate();
                 }
@@ -1221,13 +1288,8 @@ impl App {
         }
     }
 
-    unsafe fn set_cover(&mut self, rgba: Vec<u8>, w: u32, h: u32) {
-        // The DIB wants BGRA, the decoder gives RGBA.
-        let mut bgra = rgba;
-        for px in bgra.as_chunks_mut::<4>().0 {
-            px.swap(0, 2);
-        }
-
+    unsafe fn set_cover(&mut self, bgra: &[u8]) {
+        let (w, h) = (library::COVER_SIDE, library::COVER_SIDE);
         unsafe {
             let mut bmi = BITMAPINFO::default();
             bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
@@ -1250,12 +1312,55 @@ impl App {
         }
     }
 
+    /// Moves playback to the new default device, at the same position. Retries
+    /// about once a second while there is no device at all.
+    fn recover_audio(&mut self) {
+        if self.audio.as_ref().is_some_and(|a| a.lost()) {
+            self.resume_paused = Some(!self.playing);
+            self.audio = None;
+            self.playing = false;
+        } else if !self.marquee.is_multiple_of(5) {
+            return;
+        }
+        if let Some(paused) = self.resume_paused {
+            self.reopen_audio(paused);
+        }
+    }
+
+    /// Opens the device and puts the current track back where it was.
+    fn reopen_audio(&mut self, paused: bool) {
+        let Ok(audio) = Audio::open() else {
+            self.resume_paused = Some(paused); // retried from `tick`
+            return;
+        };
+        self.resume_paused = None;
+        self.idle = 0;
+        audio.set_volume(self.volume);
+        if let Some(track) = self.current.and_then(|i| self.tracks.get(i))
+            && audio.play(&track.path, self.volume).is_ok()
+        {
+            if paused {
+                audio.pause();
+            }
+            audio.seek(Duration::from_secs_f64(self.pos));
+            self.playing = !paused;
+        }
+        self.audio = Some(audio);
+        self.invalidate();
+    }
+
     fn tick(&mut self) {
         self.marquee = self.marquee.wrapping_add(1);
         self.poll_scan();
         self.poll_cover();
 
-        let finished = self.current.is_some() && self.audio.as_ref().is_some_and(|a| a.finished());
+        if self.resume_paused.is_some() || self.audio.as_ref().is_some_and(|a| a.lost()) {
+            self.recover_audio();
+        }
+
+        // Only while playing: after the last track this would otherwise fire on
+        // every tick and repaint the window forever.
+        let finished = self.playing && self.audio.as_ref().is_some_and(|a| a.finished());
         if finished {
             self.next_track(false);
             return;
@@ -1265,6 +1370,12 @@ impl App {
                 self.pos = audio.position().as_secs_f64();
             }
             self.playing = self.current.is_some() && !audio.is_paused();
+        }
+
+        self.idle = if self.playing { 0 } else { self.idle + 1 };
+        if self.idle >= IDLE_TICKS && self.audio.take().is_some() {
+            self.idle = 0;
+            trim_working_set();
         }
 
         let tip = match self.current.and_then(|i| self.tracks.get(i)) {
@@ -1473,7 +1584,7 @@ impl App {
         }
         match self.hit_test(x, y) {
             Some(Hit::Open) => {
-                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                if let Some(dir) = unsafe { pick_folder(self.hwnd) } {
                     self.load_folder(dir);
                 }
             }
@@ -1567,6 +1678,7 @@ impl App {
     fn on_key(&mut self, key: u32) {
         match key {
             k if k == VK_SPACE.0 as u32 => self.toggle_play(),
+            k if k == VK_ESCAPE.0 as u32 => self.clear_search(),
             k if k == VK_LEFT.0 as u32 => self.seek_to((self.pos - 5.0).max(0.0)),
             k if k == VK_RIGHT.0 as u32 => {
                 let dur = self.current_duration();
@@ -1576,6 +1688,51 @@ impl App {
             }
             k if k == VK_UP.0 as u32 => self.set_volume(self.volume + 0.05),
             k if k == VK_DOWN.0 as u32 => self.set_volume(self.volume - 0.05),
+            _ => {}
+        }
+    }
+
+    /// Enter and Escape pressed inside the search box.
+    fn on_search_key(&mut self, key: u32) {
+        if key == VK_ESCAPE.0 as u32 {
+            self.clear_search();
+        } else if let Some(&idx) = self.visible.first() {
+            if !self.search.trim().is_empty() {
+                self.play_index(idx);
+            }
+            unsafe {
+                let _ = SetFocus(Some(self.hwnd));
+            }
+        }
+    }
+
+    fn clear_search(&mut self) {
+        self.search.clear();
+        self.refilter();
+        self.scroll_to_current();
+        unsafe {
+            let _ = SetWindowTextW(self.edit, w!(""));
+            let _ = SetFocus(Some(self.hwnd));
+            let _ = ShowWindow(self.edit, SW_HIDE);
+        }
+        self.invalidate();
+    }
+
+    /// Media keys work even while the window is hidden. A key another player
+    /// already owns fails to register and stays with that player.
+    fn register_media_keys(&self) {
+        for key in [VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_MEDIA_NEXT_TRACK] {
+            unsafe {
+                let _ = RegisterHotKey(Some(self.hwnd), key.0 as i32, MOD_NOREPEAT, key.0 as u32);
+            }
+        }
+    }
+
+    fn on_media_key(&mut self, key: u16) {
+        match key {
+            k if k == VK_MEDIA_PLAY_PAUSE.0 => self.toggle_play(),
+            k if k == VK_MEDIA_PREV_TRACK.0 => self.prev_track(),
+            k if k == VK_MEDIA_NEXT_TRACK.0 => self.next_track(true),
             _ => {}
         }
     }
@@ -1598,15 +1755,20 @@ impl App {
     }
 
     fn context_menu_row(&mut self, row: usize) {
-        let Some(&idx) = self.visible.get(row) else {
+        let Some(path) = self
+            .visible
+            .get(row)
+            .and_then(|&i| self.tracks.get(i))
+            .map(|t| t.path.clone())
+        else {
             return;
         };
         unsafe {
             let Ok(menu) = CreatePopupMenu() else { return };
-            let _ = AppendMenuW(menu, MF_STRING, CMD_QUEUE_NEXT, w_ptr("Play next"));
-            let _ = AppendMenuW(menu, MF_STRING, CMD_QUEUE_ADD, w_ptr("Add to queue"));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_QUEUE_NEXT, w!("Play next"));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_QUEUE_ADD, w!("Add to queue"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING, CMD_QUEUE_CLEAR, w_ptr("Clear queue"));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_QUEUE_CLEAR, w!("Clear queue"));
 
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
@@ -1623,10 +1785,12 @@ impl App {
             let _ = DestroyMenu(menu);
             let _ = PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
 
-            match cmd.0 as usize {
-                CMD_QUEUE_NEXT => self.queue.push_front(idx),
-                CMD_QUEUE_ADD => self.queue.push_back(idx),
-                CMD_QUEUE_CLEAR => self.queue.clear(),
+            // The menu pumps messages, so a rescan may have re-sorted the list.
+            let idx = self.tracks.iter().position(|t| t.path == path);
+            match (cmd.0 as usize, idx) {
+                (CMD_QUEUE_NEXT, Some(i)) => self.queue.push_front(i),
+                (CMD_QUEUE_ADD, Some(i)) => self.queue.push_back(i),
+                (CMD_QUEUE_CLEAR, _) => self.queue.clear(),
                 _ => {}
             }
             self.invalidate();
@@ -1636,15 +1800,15 @@ impl App {
     unsafe fn tray_menu(&mut self, hwnd: HWND) {
         unsafe {
             let Ok(menu) = CreatePopupMenu() else { return };
-            let play = if self.playing { w_ptr("Pause") } else { w_ptr("Play") };
+            let play = if self.playing { w!("Pause") } else { w!("Play") };
             let _ = AppendMenuW(menu, MF_STRING, CMD_PLAY, play);
-            let _ = AppendMenuW(menu, MF_STRING, CMD_PREV, w_ptr("Previous"));
-            let _ = AppendMenuW(menu, MF_STRING, CMD_NEXT, w_ptr("Next"));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_PREV, w!("Previous"));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_NEXT, w!("Next"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING, CMD_SHOW, w_ptr("Show"));
-            let _ = AppendMenuW(menu, MF_STRING, CMD_HIDE, w_ptr("Hide"));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_SHOW, w!("Show"));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_HIDE, w!("Hide"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT, w_ptr("Exit"));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT, w!("Exit"));
 
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
@@ -2125,6 +2289,23 @@ impl Drop for App {
 
 // ---------------------------------------------------------------- helpers
 
+/// The standard Windows folder picker, modal to `owner`.
+unsafe fn pick_folder(owner: HWND) -> Option<PathBuf> {
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let options = dialog.GetOptions().ok()?;
+        dialog
+            .SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)
+            .ok()?;
+        dialog.Show(Some(owner)).ok()?; // an error here means "cancelled"
+        let name = dialog.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path = PathBuf::from(OsString::from_wide(name.as_wide()));
+        CoTaskMemFree(Some(name.0 as *const c_void));
+        Some(path)
+    }
+}
+
 fn trim_working_set() {
     // Ask Windows to page out what the scan/decoding touched; task manager then shows the real footprint.
     unsafe {
@@ -2349,6 +2530,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         let x = (lp.0 & 0xffff) as i16 as i32;
                         let y = ((lp.0 >> 16) & 0xffff) as i16 as i32;
                         app.on_mouse_move(x, y);
+                        // Ask to be told when the pointer leaves, to drop the hover.
+                        let mut track = TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        let _ = TrackMouseEvent(&mut track);
+                        LRESULT(0)
+                    }
+                    WM_MOUSELEAVE => {
+                        if app.hover.take().is_some() {
+                            app.invalidate();
+                        }
                         LRESULT(0)
                     }
                     WM_LBUTTONDOWN => {
@@ -2378,6 +2573,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     WM_MOUSEWHEEL => {
                         let delta = ((wp.0 >> 16) & 0xffff) as i16 as i32;
                         app.on_wheel(delta);
+                        LRESULT(0)
+                    }
+                    WM_HOTKEY => {
+                        app.on_media_key(wp.0 as u16);
+                        LRESULT(0)
+                    }
+                    WM_SEARCH_KEY => {
+                        app.on_search_key(wp.0 as u32);
                         LRESULT(0)
                     }
                     WM_KEYDOWN => {
@@ -2418,6 +2621,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         }
                         LRESULT(0)
                     }
+                    // Shutdown and logoff never send WM_DESTROY.
+                    WM_ENDSESSION => {
+                        if wp.0 != 0 {
+                            app.save_settings();
+                        }
+                        LRESULT(0)
+                    }
                     WM_CLOSE => {
                         // Closing hides to tray; without a tray icon hiding
                         // would leave the app unreachable, so exit instead.
@@ -2442,7 +2652,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     WM_SETCURSOR => {
                         // Use the live cursor position: `hover` may not match the
                         // control the pointer just left.
-                        if (lp.0 & 0xffff) as u32 == HTCLIENT {
+                        // Child windows forward this too: leave the search
+                        // box its own I-beam.
+                        if HWND(wp.0 as *mut c_void) == hwnd && (lp.0 & 0xffff) as u32 == HTCLIENT {
                             let mut pt = POINT::default();
                             let _ = GetCursorPos(&mut pt);
                             let _ = ScreenToClient(hwnd, &mut pt);
@@ -2471,10 +2683,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 fn main() -> windows::core::Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        // For the folder picker; the process exits without needing to undo it.
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
 
         let instance = GetModuleHandleW(None)?;
-        let class_name = w_ptr("JustMusicWindow");
-        TASKBAR_CREATED.store(RegisterWindowMessageW(w_ptr("TaskbarCreated")), Ordering::Relaxed);
+        let class_name = w!("JustMusicWindow");
+        TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
 
         let wc = WNDCLASSW {
             style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
@@ -2491,7 +2705,7 @@ fn main() -> windows::core::Result<()> {
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             class_name,
-            w_ptr("Just Music"),
+            w!("Just Music"),
             WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -2532,6 +2746,16 @@ fn main() -> windows::core::Result<()> {
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            // The search box is the only child. Take Enter and Escape from it
+            // before translation, which also avoids the system beep.
+            if msg.message == WM_KEYDOWN
+                && msg.hwnd != hwnd
+                && GetParent(msg.hwnd).is_ok_and(|parent| parent == hwnd)
+                && (msg.wParam.0 == VK_RETURN.0 as usize || msg.wParam.0 == VK_ESCAPE.0 as usize)
+            {
+                SendMessageW(hwnd, WM_SEARCH_KEY, Some(msg.wParam), None);
+                continue;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

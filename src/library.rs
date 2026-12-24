@@ -8,8 +8,21 @@ use std::{
 };
 
 use lofty::{
+    config::ParseOptions,
     file::{AudioFile, TaggedFileExt},
+    probe::Probe,
     tag::Accessor,
+};
+use windows::Win32::{
+    Graphics::Imaging::{
+        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICImagingFactory,
+        WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
+        WICDecodeMetadataCacheOnDemand, WICRect,
+    },
+    System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+        CoUninitialize,
+    },
 };
 
 pub const AUDIO_EXT: &[&str] = &["mp3", "flac", "wav", "ogg", "m4a", "aac", "mp4"];
@@ -32,7 +45,11 @@ pub fn read_track(path: PathBuf) -> Track {
     let mut artist = String::new();
     let mut duration = 0.0;
 
-    if let Ok(file) = lofty::read_from_path(&path) {
+    // Cover art is loaded on demand by `cover_rgba`, so skip it while indexing.
+    let parsed = Probe::open(&path)
+        .ok()
+        .and_then(|p| p.options(ParseOptions::new().read_cover_art(false)).read().ok());
+    if let Some(file) = parsed {
         duration = file.properties().duration().as_secs_f64();
         if let Some(tag) = file.primary_tag().or_else(|| file.first_tag()) {
             if let Some(t) = tag.title() {
@@ -55,9 +72,10 @@ pub fn read_track(path: PathBuf) -> Track {
 
 /// Cheap change detector for a file, so unchanged tracks skip tag parsing.
 fn file_stamp(path: &Path) -> u64 {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return 0;
-    };
+    std::fs::metadata(path).map_or(0, |meta| meta_stamp(&meta))
+}
+
+fn meta_stamp(meta: &std::fs::Metadata) -> u64 {
     let mtime = meta
         .modified()
         .ok()
@@ -91,13 +109,22 @@ fn scan_dir(
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() {
+        // On Windows the directory listing already carries size and mtime;
+        // only links and junctions need a separate lookup.
+        let meta = match entry.metadata() {
+            Ok(meta) if !meta.is_symlink() => Ok(meta),
+            _ => std::fs::metadata(&path),
+        };
+        let Ok(meta) = meta else {
+            continue;
+        };
+        if meta.is_dir() {
             scan_dir(&path, out, reuse, count, depth + 1);
         } else if let Some(ext) = path.extension().and_then(|e| e.to_str())
             && AUDIO_EXT.iter().any(|audio| ext.eq_ignore_ascii_case(audio))
         {
             let track = match reuse.get(&path) {
-                Some(old) if old.stamp == file_stamp(&path) => old.clone(),
+                Some(old) if old.stamp == meta_stamp(&meta) => old.clone(),
                 _ => read_track(path),
             };
             out.push(track);
@@ -106,24 +133,68 @@ fn scan_dir(
     }
 }
 
-/// RGBA pixels plus their dimensions.
-pub type CoverImage = (Vec<u8>, u32, u32);
+/// Side of the square cover thumbnail, in pixels.
+pub const COVER_SIDE: u32 = 160;
 
-/// RGBA thumbnail of the embedded cover, if any.
-pub fn cover_rgba(path: &Path) -> Option<CoverImage> {
+/// Top-down BGRA thumbnail of the embedded cover, if any.
+pub fn cover_bgra(path: &Path) -> Option<Vec<u8>> {
     let file = lofty::read_from_path(path).ok()?;
     let pic = file
         .primary_tag()
         .or_else(|| file.first_tag())?
         .pictures()
         .first()?;
-    let img = image::load_from_memory(pic.data())
-        .ok()?
-        // The UI draws a square; cropping to fill beats stretching the art.
-        .resize_to_fill(160, 160, image::imageops::FilterType::Triangle)
-        .to_rgba8();
-    let (w, h) = img.dimensions();
-    Some((img.into_raw(), w, h))
+    unsafe {
+        let com = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let pixels = decode_square(pic.data(), COVER_SIDE);
+        if com {
+            CoUninitialize();
+        }
+        pixels.ok()
+    }
+}
+
+/// Decodes with the codecs built into Windows (WIC), so no image library has to
+/// be linked in. The UI draws a square: scale to fill it and crop the centre.
+unsafe fn decode_square(data: &[u8], side: u32) -> windows::core::Result<Vec<u8>> {
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let stream = factory.CreateStream()?;
+        stream.InitializeFromMemory(data)?;
+        let decoder = factory.CreateDecoderFromStream(
+            &stream,
+            std::ptr::null(),
+            WICDecodeMetadataCacheOnDemand,
+        )?;
+        let frame = decoder.GetFrame(0)?;
+        let (mut w, mut h) = (0, 0);
+        frame.GetSize(&mut w, &mut h)?;
+        let short = u64::from(w.min(h).max(1));
+        let fit = |v: u32| (u64::from(v) * u64::from(side)).div_ceil(short).max(u64::from(side)) as u32;
+        let (sw, sh) = (fit(w), fit(h));
+
+        let scaler = factory.CreateBitmapScaler()?;
+        scaler.Initialize(&frame, sw, sh, WICBitmapInterpolationModeFant)?;
+        let converter = factory.CreateFormatConverter()?;
+        converter.Initialize(
+            &scaler,
+            &GUID_WICPixelFormat32bppBGRA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            WICBitmapPaletteTypeCustom,
+        )?;
+        let crop = WICRect {
+            X: ((sw - side) / 2) as i32,
+            Y: ((sh - side) / 2) as i32,
+            Width: side as i32,
+            Height: side as i32,
+        };
+        let mut pixels = vec![0u8; (side * side * 4) as usize];
+        converter.CopyPixels(&crop, side * 4, &mut pixels)?;
+        Ok(pixels)
+    }
 }
 
 pub struct Settings {
@@ -350,5 +421,28 @@ mod tests {
         assert_eq!(back[1].stamp, 0xdead_beef);
         assert!(wrong_folder.is_empty());
         assert!(read_cache(&file, folder).is_empty());
+    }
+
+    /// A 4x2 24-bit BMP, left half red and right half blue: enough to check that
+    /// WIC scales, crops and returns BGRA.
+    #[test]
+    fn covers_are_decoded_to_a_cropped_bgra_square() {
+        let mut bmp = b"BM".to_vec();
+        for v in [78u32, 0, 54, 40, 4, 2] {
+            bmp.extend(v.to_le_bytes());
+        }
+        bmp.extend([1, 0, 24, 0]);
+        bmp.extend([0u8; 24]);
+        for _ in 0..2 {
+            bmp.extend([0, 0, 255, 0, 0, 255, 255, 0, 0, 255, 0, 0]);
+        }
+        let pixels = unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            decode_square(&bmp, 8).expect("decode")
+        };
+        assert_eq!(pixels.len(), 8 * 8 * 4);
+        assert_eq!(pixels[..4], [0, 0, 255, 255]); // red, as BGRA
+        assert_eq!(pixels[7 * 4..8 * 4], [255, 0, 0, 255]); // blue
+        assert!(unsafe { decode_square(b"not a picture", 8) }.is_err());
     }
 }

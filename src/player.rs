@@ -1,23 +1,53 @@
 //! Thin wrapper around rodio: one track at a time, no effects.
 
-use std::{fs::File, path::Path, time::Duration};
+use std::{
+    fs::File,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
-use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player};
+use rodio::{CpalError, CpalErrorKind, Decoder, DeviceSinkBuilder, MixerDeviceSink, Player};
 
 pub struct Audio {
     // Dropping the device sink kills playback, so keep it alive.
     _device: MixerDeviceSink,
     player: Player,
+    /// Set from the audio thread when the output stream dies.
+    lost: Arc<AtomicBool>,
 }
 
 impl Audio {
     pub fn open() -> Result<Self, String> {
-        let device = DeviceSinkBuilder::open_default_sink().map_err(|e| e.to_string())?;
+        let lost = Arc::new(AtomicBool::new(false));
+        let flag = lost.clone();
+        // Unplugging or switching the default device ends the stream for good.
+        let on_error = move |e: CpalError| {
+            if matches!(
+                e.kind(),
+                CpalErrorKind::StreamInvalidated | CpalErrorKind::DeviceNotAvailable
+            ) {
+                flag.store(true, Ordering::Relaxed);
+            }
+        };
+        let device = DeviceSinkBuilder::from_default_device()
+            .and_then(|b| b.with_error_callback(on_error).open_sink_or_fallback())
+            .or_else(|_| DeviceSinkBuilder::open_default_sink())
+            .map_err(|e| e.to_string())?;
         let player = Player::connect_new(device.mixer());
         Ok(Self {
             _device: device,
             player,
+            lost,
         })
+    }
+
+    /// True once the output device is gone and `Audio` has to be reopened.
+    pub fn lost(&self) -> bool {
+        self.lost.load(Ordering::Relaxed)
     }
 
     /// Starts playing `path` from the beginning.
@@ -42,7 +72,7 @@ impl Audio {
         self.player.stop();
         self.player.set_volume(volume);
         self.player.append(source);
-        // `stop()` leaves the player paused.
+        // The player may have been left paused.
         self.player.play();
         Ok(())
     }
@@ -64,7 +94,10 @@ impl Audio {
     }
 
     pub fn seek(&self, pos: Duration) {
-        let _ = self.player.try_seek(pos);
+        // A seek waits for the audio thread, which never answers on a dead stream.
+        if !self.lost() {
+            let _ = self.player.try_seek(pos);
+        }
     }
 
     pub fn position(&self) -> Duration {
@@ -78,5 +111,7 @@ impl Audio {
 
     pub fn stop(&self) {
         self.player.stop();
+        // rodio's `stop` doesn't pause, which would leave the UI "playing".
+        self.player.pause();
     }
 }
